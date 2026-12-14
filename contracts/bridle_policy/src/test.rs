@@ -13,8 +13,8 @@ struct Fixture {
     mandate_id: u64,
 }
 
-/// per_tx_cap 100, total_cap 250, review_threshold 60, expiry now+3600,
-/// escrow funded with 1_000.
+/// per_tx_cap 100, total_cap 250, review_threshold 60, expiry now+3600.
+/// Owner is minted 1_000 and deposits 250 into the mandate's escrow.
 fn setup() -> Fixture {
     let env = Env::default();
     env.mock_all_auths();
@@ -30,7 +30,7 @@ fn setup() -> Fixture {
     let contract_id = env.register(BridlePolicy, ());
     let client = BridlePolicyClient::new(&env, &contract_id);
 
-    token::StellarAssetClient::new(&env, &token).mint(&contract_id, &1_000);
+    token::StellarAssetClient::new(&env, &token).mint(&owner, &1_000);
 
     let mandate_id = client.create_mandate(
         &owner,
@@ -42,6 +42,7 @@ fn setup() -> Fixture {
         &(1_700_000_000 + 3_600),
         &60,
     );
+    client.deposit(&mandate_id, &250);
 
     Fixture {
         env,
@@ -260,14 +261,167 @@ fn zero_and_negative_amounts_blocked_and_unknown_mandate() {
 fn owner_can_withdraw_unspent_only() {
     let f = setup();
     f.client.propose_payment(&f.mandate_id, &f.payee, &50);
-    // unspent = 200; asking for more fails
+    // escrow = 250 - 50 = 200; asking for more fails
     assert_eq!(
         f.client
             .try_withdraw_unspent(&f.mandate_id, &201)
             .unwrap_err()
             .unwrap(),
+        Error::InsufficientEscrow
+    );
+    assert_eq!(f.client.withdraw_unspent(&f.mandate_id, &200), 0);
+    // 1_000 minted - 250 deposited + 200 withdrawn
+    assert_eq!(balance(&f, &f.owner), 950);
+    assert_eq!(f.client.escrow(&f.mandate_id), 0);
+}
+
+// ---- Escrow segregation (regressions for the pooled-escrow drain) ----
+
+fn mandate_for(f: &Fixture, owner: &Address, agent: &Address, payee: &Address, cap: i128) -> u64 {
+    f.client.create_mandate(
+        owner,
+        agent,
+        &f.token,
+        &cap,
+        &cap,
+        &Vec::from_array(&f.env, [payee.clone()]),
+        &(1_700_000_000 + 3_600),
+        &0,
+    )
+}
+
+#[test]
+fn deposit_moves_owner_funds_into_that_mandate_only() {
+    let f = setup();
+    assert_eq!(balance(&f, &f.owner), 750);
+    assert_eq!(balance(&f, &f.client.address), 250);
+    assert_eq!(f.client.escrow(&f.mandate_id), 250);
+    assert_eq!(f.client.get_mandate(&f.mandate_id).escrow, 250);
+    assert_eq!(f.client.deposit(&f.mandate_id, &100), 350);
+    assert_eq!(balance(&f, &f.owner), 650);
+    assert_eq!(
+        f.client.try_deposit(&f.mandate_id, &0).unwrap_err().unwrap(),
         Error::InvalidAmount
     );
-    f.client.withdraw_unspent(&f.mandate_id, &200);
-    assert_eq!(balance(&f, &f.owner), 200);
+}
+
+#[test]
+fn deposit_requires_owner_auth() {
+    let f = setup();
+    f.client.deposit(&f.mandate_id, &10);
+    let auths = f.env.auths();
+    assert_eq!(auths.len(), 1);
+    assert_eq!(auths[0].0, f.owner);
+}
+
+#[test]
+fn stranger_cannot_withdraw_another_mandates_escrow() {
+    let f = setup();
+    let attacker_agent = Address::generate(&f.env);
+    let id = mandate_for(&f, &f.stranger, &attacker_agent, &f.stranger, 1_000);
+    assert_eq!(
+        f.client.try_withdraw_unspent(&id, &250).unwrap_err().unwrap(),
+        Error::InsufficientEscrow
+    );
+    assert_eq!(balance(&f, &f.stranger), 0);
+    // Victim's mandate still fully funded and payable.
+    assert_eq!(f.client.escrow(&f.mandate_id), 250);
+    f.client.propose_payment(&f.mandate_id, &f.payee, &50);
+    assert_eq!(balance(&f, &f.payee), 50);
+}
+
+#[test]
+fn stranger_agent_cannot_pay_out_of_another_mandates_escrow() {
+    let f = setup();
+    let attacker_agent = Address::generate(&f.env);
+    let id = mandate_for(&f, &f.stranger, &attacker_agent, &f.stranger, 1_000);
+    assert_eq!(
+        f.client.try_propose_payment(&id, &f.stranger, &250).unwrap_err().unwrap(),
+        Error::InsufficientEscrow
+    );
+    assert_eq!(balance(&f, &f.stranger), 0);
+    assert_eq!(balance(&f, &f.client.address), 250);
+}
+
+#[test]
+fn withdraw_is_debited_and_not_repeatable() {
+    let f = setup();
+    f.client.withdraw_unspent(&f.mandate_id, &250);
+    assert_eq!(
+        f.client.try_withdraw_unspent(&f.mandate_id, &250).unwrap_err().unwrap(),
+        Error::InsufficientEscrow
+    );
+    assert_eq!(balance(&f, &f.owner), 1_000);
+    assert_eq!(balance(&f, &f.client.address), 0);
+}
+
+#[test]
+fn payment_needs_escrow_even_within_caps() {
+    let f = setup();
+    f.client.withdraw_unspent(&f.mandate_id, &220); // escrow 30
+    assert_eq!(
+        f.client.try_propose_payment(&f.mandate_id, &f.payee, &40).unwrap_err().unwrap(),
+        Error::InsufficientEscrow
+    );
+    f.client.deposit(&f.mandate_id, &10); // escrow 40
+    f.client.propose_payment(&f.mandate_id, &f.payee, &40);
+    assert_eq!(f.client.escrow(&f.mandate_id), 0);
+    assert_eq!(f.client.get_mandate(&f.mandate_id).spent, 40);
+}
+
+#[test]
+fn two_mandates_are_isolated() {
+    let f = setup();
+    let owner_b = Address::generate(&f.env);
+    let agent_b = Address::generate(&f.env);
+    token::StellarAssetClient::new(&f.env, &f.token).mint(&owner_b, &100);
+    let b = mandate_for(&f, &owner_b, &agent_b, &f.payee, 500);
+    f.client.deposit(&b, &100);
+    f.client.propose_payment(&b, &f.payee, &100);
+    assert_eq!(
+        f.client.try_propose_payment(&b, &f.payee, &1).unwrap_err().unwrap(),
+        Error::InsufficientEscrow
+    );
+    // A's escrow untouched by B's spending.
+    assert_eq!(f.client.escrow(&f.mandate_id), 250);
+}
+
+#[test]
+fn tokens_sent_directly_are_not_credited_to_any_mandate() {
+    let f = setup();
+    let attacker_agent = Address::generate(&f.env);
+    let id = mandate_for(&f, &f.stranger, &attacker_agent, &f.stranger, 1_000);
+    token::StellarAssetClient::new(&f.env, &f.token).mint(&f.client.address, &500);
+    assert_eq!(f.client.escrow(&id), 0);
+    assert_eq!(
+        f.client.try_withdraw_unspent(&id, &1).unwrap_err().unwrap(),
+        Error::InsufficientEscrow
+    );
+}
+
+#[test]
+fn revoked_mandate_refunds_but_takes_no_deposits_or_approvals() {
+    let f = setup();
+    f.client.revoke(&f.mandate_id);
+    assert_eq!(
+        f.client.try_deposit(&f.mandate_id, &10).unwrap_err().unwrap(),
+        Error::Revoked
+    );
+    assert_eq!(
+        f.client
+            .try_approve_payment(&f.mandate_id, &f.payee, &80)
+            .unwrap_err()
+            .unwrap(),
+        Error::Revoked
+    );
+    f.client.withdraw_unspent(&f.mandate_id, &250);
+    assert_eq!(balance(&f, &f.owner), 1_000);
+}
+
+#[test]
+fn expired_mandate_owner_can_still_withdraw() {
+    let f = setup();
+    f.env.ledger().set_timestamp(1_700_000_000 + 10_000);
+    f.client.withdraw_unspent(&f.mandate_id, &250);
+    assert_eq!(balance(&f, &f.owner), 1_000);
 }

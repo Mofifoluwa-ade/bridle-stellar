@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Bridle on Stellar — testnet demo.
-# Owner creates a mandate; agent pays within it; agent attempts over the
-# per-tx cap, to an unapproved payee, and after revoke — all blocked.
+# Owner creates a mandate and funds its own escrow; agent pays within it;
+# agent attempts over the per-tx cap, to an unapproved payee, and after
+# revoke — all blocked. A stranger cannot withdraw the owner's escrow.
 # Prereqs: stellar CLI, identities owner/agent/payee/stranger funded on
 # testnet (stellar keys generate --fund), CONTRACT_ID + ASSET_ID exported.
 set -euo pipefail
@@ -17,15 +18,24 @@ PAYEE=$(stellar keys address bridle-payee)
 STRANGER=$(stellar keys address bridle-stranger)
 EXPIRY=$(( $(date +%s) + 86400 ))
 
-echo "== owner funds escrow (1000 units of asset to contract) =="
-stellar contract invoke --id "$ASSET_ID" --source bridle-owner --network "$NETWORK" -- \
-  transfer --from "$OWNER" --to "$CONTRACT_ID" --amount 1000
-
 echo "== owner creates mandate: per-tx cap 100, total 250, review > 60 =="
 stellar contract invoke --id "$CONTRACT_ID" --source bridle-owner --network "$NETWORK" -- \
   create_mandate --owner "$OWNER" --agent "$AGENT" --asset "$ASSET_ID" \
   --per_tx_cap 100 --total_cap 250 --payees "[\"$PAYEE\"]" \
   --expiry "$EXPIRY" --review_threshold 60
+
+echo "== owner deposits 250 into mandate 0's own escrow =="
+# Never transfer to the contract directly: only deposit credits a mandate.
+stellar contract invoke --id "$CONTRACT_ID" --source bridle-owner --network "$NETWORK" -- \
+  deposit --mandate_id 0 --amount 250
+
+echo "== stranger makes their own mandate and tries to withdraw (should fail: InsufficientEscrow) =="
+stellar contract invoke --id "$CONTRACT_ID" --source bridle-stranger --network "$NETWORK" -- \
+  create_mandate --owner "$STRANGER" --agent "$STRANGER" --asset "$ASSET_ID" \
+  --per_tx_cap 250 --total_cap 250 --payees "[\"$STRANGER\"]" \
+  --expiry "$EXPIRY" --review_threshold 0
+stellar contract invoke --id "$CONTRACT_ID" --source bridle-stranger --network "$NETWORK" -- \
+  withdraw_unspent --mandate_id 1 --amount 250 || true
 
 echo "== agent pays 40 to approved payee (should succeed) =="
 stellar contract invoke --id "$CONTRACT_ID" --source bridle-agent --network "$NETWORK" -- \
@@ -58,3 +68,7 @@ stellar contract invoke --id "$CONTRACT_ID" --source bridle-agent --network "$NE
 echo "== final mandate state =="
 stellar contract invoke --id "$CONTRACT_ID" --source bridle-owner --network "$NETWORK" -- \
   get_mandate --mandate_id 0
+
+echo "== owner withdraws what is left of mandate 0's escrow (130) =="
+stellar contract invoke --id "$CONTRACT_ID" --source bridle-owner --network "$NETWORK" -- \
+  withdraw_unspent --mandate_id 0 --amount 130

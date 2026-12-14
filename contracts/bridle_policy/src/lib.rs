@@ -1,13 +1,18 @@
 #![no_std]
 //! Bridle Policy — budget rules for agent payments on Stellar (Soroban).
 //!
-//! Give the agent a limit, not the keys. The owner funds this contract
-//! (escrow) and creates a *mandate*: which agent may spend, on which asset,
+//! Give the agent a limit, not the keys. The owner creates a *mandate* and
+//! funds it with `deposit` (escrow held per mandate): which agent may spend, on which asset,
 //! up to a per-transaction cap and a total cap, only to approved payees,
 //! only before an expiry, and only without owner review below a threshold.
 //! The agent never holds the funds and cannot spend outside the mandate:
 //! every rule is checked on-chain in `propose_payment`, and a violation
 //! reverts with a specific error instead of moving money.
+//!
+//! Escrow is segregated per mandate: `deposit` moves the owner's tokens in
+//! and credits that mandate's `escrow`; payments and `withdraw_unspent`
+//! only ever draw from that mandate's own `escrow`. Tokens sent to the
+//! contract any other way are not credited to any mandate.
 
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, token, Address, Env, Vec,
@@ -30,6 +35,8 @@ pub enum Error {
     PayeeNotAllowed = 11,
     NeedsReview = 12,
     NotOwner = 13,
+    /// The mandate's own escrow does not cover the payment/withdrawal.
+    InsufficientEscrow = 14,
 }
 
 #[contracttype]
@@ -47,6 +54,9 @@ pub struct Mandate {
     pub review_threshold: i128,
     pub spent: i128,
     pub revoked: bool,
+    /// Tokens escrowed for this mandate only (deposits minus payments and
+    /// withdrawals). Never shared with other mandates.
+    pub escrow: i128,
 }
 
 /// A one-time owner approval for a single over-threshold payment.
@@ -66,6 +76,11 @@ enum DataKey {
 }
 
 const MAX_PAYEES: u32 = 20;
+
+/// ~5s ledgers: keep entries alive for ~30 days, bump when under ~7 days.
+const DAY_IN_LEDGERS: u32 = 17_280;
+const TTL_THRESHOLD: u32 = 7 * DAY_IN_LEDGERS;
+const TTL_EXTEND_TO: u32 = 30 * DAY_IN_LEDGERS;
 
 #[contractevent]
 pub struct MandateCreated {
@@ -95,14 +110,30 @@ pub struct MandateRevoked {
     pub mandate_id: u64,
 }
 
+#[contractevent]
+pub struct Deposited {
+    #[topic]
+    pub mandate_id: u64,
+    pub amount: i128,
+    pub escrow: i128,
+}
+
+#[contractevent]
+pub struct Withdrawn {
+    #[topic]
+    pub mandate_id: u64,
+    pub amount: i128,
+    pub escrow: i128,
+}
+
 #[contract]
 pub struct BridlePolicy;
 
 #[contractimpl]
 impl BridlePolicy {
-    /// Owner creates a mandate. Funds are escrowed by transferring the
-    /// asset to this contract's address; the mandate bounds how the agent
-    /// can draw them down. Returns the mandate id.
+    /// Owner creates a mandate with an empty escrow. Fund it with
+    /// `deposit`; the mandate bounds how the agent can draw that escrow
+    /// down. Returns the mandate id.
     #[allow(clippy::too_many_arguments)]
     pub fn create_mandate(
         env: Env,
@@ -141,16 +172,43 @@ impl BridlePolicy {
             review_threshold,
             spent: 0,
             revoked: false,
+            escrow: 0,
         };
-        env.storage().instance().set(&DataKey::Mandate(id), &mandate);
+        Self::save(&env, id, &mandate);
         env.storage().instance().set(&DataKey::NextId, &(id + 1));
+        Self::bump_instance(&env);
         MandateCreated { mandate_id: id, per_tx_cap: mandate.per_tx_cap }.publish(&env);
         Ok(id)
     }
 
+    /// Owner moves `amount` of the mandate's asset from their account into
+    /// this mandate's escrow. Returns the mandate's new escrow balance.
+    pub fn deposit(env: Env, mandate_id: u64, amount: i128) -> Result<i128, Error> {
+        let mut mandate = Self::load(&env, mandate_id)?;
+        mandate.owner.require_auth();
+        if mandate.revoked {
+            return Err(Error::Revoked);
+        }
+        if amount <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+        mandate.escrow = mandate
+            .escrow
+            .checked_add(amount)
+            .ok_or(Error::InvalidAmount)?;
+        Self::save(&env, mandate_id, &mandate);
+        token::Client::new(&env, &mandate.asset).transfer(
+            &mandate.owner,
+            &env.current_contract_address(),
+            &amount,
+        );
+        Deposited { mandate_id, amount, escrow: mandate.escrow }.publish(&env);
+        Ok(mandate.escrow)
+    }
+
     /// Agent proposes a payment. Every mandate rule is checked on-chain;
-    /// any violation reverts and no funds move. On success the escrowed
-    /// asset is transferred to the payee and `spent` is incremented.
+    /// any violation reverts and no funds move. On success the asset is
+    /// paid out of this mandate's own escrow and `spent` is incremented.
     pub fn propose_payment(
         env: Env,
         mandate_id: u64,
@@ -182,19 +240,21 @@ impl BridlePolicy {
             // Over-threshold payments need a matching one-time owner
             // approval, consumed on use so it cannot be replayed.
             let approval: Option<Approval> =
-                env.storage().instance().get(&DataKey::Approval(mandate_id));
+                env.storage().persistent().get(&DataKey::Approval(mandate_id));
             match approval {
                 Some(a) if a.payee == payee && a.amount == amount => {
-                    env.storage().instance().remove(&DataKey::Approval(mandate_id));
+                    env.storage().persistent().remove(&DataKey::Approval(mandate_id));
                 }
                 _ => return Err(Error::NeedsReview),
             }
         }
+        if amount > mandate.escrow {
+            return Err(Error::InsufficientEscrow);
+        }
 
         mandate.spent += amount;
-        env.storage()
-            .instance()
-            .set(&DataKey::Mandate(mandate_id), &mandate);
+        mandate.escrow -= amount;
+        Self::save(&env, mandate_id, &mandate);
 
         token::Client::new(&env, &mandate.asset).transfer(
             &env.current_contract_address(),
@@ -215,13 +275,19 @@ impl BridlePolicy {
     ) -> Result<(), Error> {
         let mandate = Self::load(&env, mandate_id)?;
         mandate.owner.require_auth();
+        if mandate.revoked {
+            return Err(Error::Revoked);
+        }
         if amount <= 0 {
             return Err(Error::InvalidAmount);
         }
-        env.storage().instance().set(
-            &DataKey::Approval(mandate_id),
-            &Approval { payee, amount },
-        );
+        let key = DataKey::Approval(mandate_id);
+        env.storage()
+            .persistent()
+            .set(&key, &Approval { payee, amount });
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
         PaymentApproved { mandate_id, amount }.publish(&env);
         Ok(())
     }
@@ -231,31 +297,36 @@ impl BridlePolicy {
         let mut mandate = Self::load(&env, mandate_id)?;
         mandate.owner.require_auth();
         mandate.revoked = true;
+        Self::save(&env, mandate_id, &mandate);
         env.storage()
-            .instance()
-            .set(&DataKey::Mandate(mandate_id), &mandate);
-        env.storage()
-            .instance()
+            .persistent()
             .remove(&DataKey::Approval(mandate_id));
         MandateRevoked { mandate_id }.publish(&env);
         Ok(())
     }
 
-    /// Owner withdraws unspent escrowed funds for a mandate's asset.
-    /// (Escrow is pooled per asset in this MVP; the amount is bounded by
-    /// the mandate's unspent total cap.)
-    pub fn withdraw_unspent(env: Env, mandate_id: u64, amount: i128) -> Result<(), Error> {
-        let mandate = Self::load(&env, mandate_id)?;
+    /// Owner withdraws from this mandate's own escrow (any time, including
+    /// after revoke or expiry). Bounded by and debited from the mandate's
+    /// escrow, so it can never reach funds deposited for another mandate.
+    /// Returns the mandate's remaining escrow.
+    pub fn withdraw_unspent(env: Env, mandate_id: u64, amount: i128) -> Result<i128, Error> {
+        let mut mandate = Self::load(&env, mandate_id)?;
         mandate.owner.require_auth();
-        if amount <= 0 || amount > mandate.total_cap - mandate.spent {
+        if amount <= 0 {
             return Err(Error::InvalidAmount);
         }
+        if amount > mandate.escrow {
+            return Err(Error::InsufficientEscrow);
+        }
+        mandate.escrow -= amount;
+        Self::save(&env, mandate_id, &mandate);
         token::Client::new(&env, &mandate.asset).transfer(
             &env.current_contract_address(),
             &mandate.owner,
             &amount,
         );
-        Ok(())
+        Withdrawn { mandate_id, amount, escrow: mandate.escrow }.publish(&env);
+        Ok(mandate.escrow)
     }
 
     pub fn get_mandate(env: Env, mandate_id: u64) -> Result<Mandate, Error> {
@@ -267,11 +338,39 @@ impl BridlePolicy {
         Ok(mandate.total_cap - mandate.spent)
     }
 
+    /// Funds escrowed for this mandate and not yet paid or withdrawn.
+    pub fn escrow(env: Env, mandate_id: u64) -> Result<i128, Error> {
+        Ok(Self::load(&env, mandate_id)?.escrow)
+    }
+
     fn load(env: &Env, mandate_id: u64) -> Result<Mandate, Error> {
+        let key = DataKey::Mandate(mandate_id);
+        let mandate: Mandate = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(Error::MandateNotFound)?;
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        Self::bump_instance(env);
+        Ok(mandate)
+    }
+
+    /// Mandates live in persistent storage (one entry each), so the
+    /// contract instance does not grow with every mandate.
+    fn save(env: &Env, mandate_id: u64, mandate: &Mandate) {
+        let key = DataKey::Mandate(mandate_id);
+        env.storage().persistent().set(&key, mandate);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+    }
+
+    fn bump_instance(env: &Env) {
         env.storage()
             .instance()
-            .get(&DataKey::Mandate(mandate_id))
-            .ok_or(Error::MandateNotFound)
+            .extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
     }
 }
 
