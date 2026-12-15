@@ -49,28 +49,47 @@ checks are the product; x402 is the intended caller.
 
 ## Testnet deployment
 
-**Superseded — do not use.** The deployment below is the first version, where
-escrow was pooled per asset: anyone could create a mandate with a large cap
-and `withdraw_unspent` (repeatedly) from funds other owners had escrowed. The
-current source fixes this with per-mandate escrow (`deposit`). Redeploy it and
-record the new contract id here.
+Current deployment (per-mandate escrow, deployed 15 Dec 2026):
 
-- Old contract ID: `CDEG2CHCISCL4VL3DO4ANBV6PWOTN3WNGA3EVYWBKXBYPPJZKUCHJELN`
-  ([Stellar Lab](https://lab.stellar.org/r/testnet/contract/CDEG2CHCISCL4VL3DO4ANBV6PWOTN3WNGA3EVYWBKXBYPPJZKUCHJELN))
-- Wasm hash: `b56651f9c81ca591cb8330976f5394165dd075b6dd32cd0142aaea68c4c59a6c`
+- Contract ID: `CDJA762DJFS2QSP3634CTGHCC6NGLXZKZE5WFCQUH4PTQXEVSHQOORJZ`
+  ([Stellar Lab](https://lab.stellar.org/r/testnet/contract/CDJA762DJFS2QSP3634CTGHCC6NGLXZKZE5WFCQUH4PTQXEVSHQOORJZ))
+- Wasm hash: `8c27ab084bcf8b62e67d5d74a942ff1350f4cc5f79657fcd5910c7b81b772722`
 - Asset (native XLM SAC): `CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC`
-- Demo transactions (14 Dec 2026, amounts in stroops):
-  - deploy: `3e608f673c2ff85316b608a9d1fef6070556c80c695f4fb9b1bc60eec6e1246a`
-  - create mandate: `ab09130796b705866842d05f3a36fd5867a50c6cb4d3b1f7c5fe78c1fbc55e04`
-  - agent pays 40: `3099d7e6e49417b8cda5e77225441c379648d13c14d8b95f72933e1851e3f84b`
-  - over-cap (101), unapproved payee, and over-threshold (80) attempts all
-    reverted in simulation (`Error(Contract, #9/#11/#12)`) — no tx submitted,
-    no funds moved
-  - owner approves 80: `74584d86329caa8d3f187f0000dac8e6ab54c9d21ef08e1e288457d123fcc7b4`
-  - agent pays approved 80: `5830d2155ab91073ad9ab234da20e46228108e29815cb8f854dea5c081552b82`
-  - owner revokes: `06168f79578f9e2cc971d8bcb5bab958e4d2eb8e3a01a7a98bc0260db6386f69`;
+- No constructor or `initialize`: the contract has no global admin or asset.
+  Deploy the wasm, then call `create_mandate` (each mandate names its own
+  asset) and fund it with `deposit`.
+- Demo transactions (15 Dec 2026, amounts in stroops):
+  - deploy: `40572bbaba2d2c1ddc7849914aa3672014538ae64a5da7747c4c25b963c65c6e`
+  - create mandate 0 (per-tx cap 100, total cap 250, review > 60):
+    `3e609d515f33c086a8613147405114079d82f79df0042d0ddcbf7395dc554247`
+  - deposit 250 into mandate 0's escrow:
+    `62232f8f7e4d8c665a900aad8e369e307ac1764b24e96af06233568f07149424`
+  - stranger creates mandate 1 (tx
+    `7ded4b38dcf2c68833db1e5dcfca2091d67291e3cb109d03b5753516f4609153`)
+    and tries `withdraw_unspent`: reverted in simulation
+    (`Error(Contract, #14)` InsufficientEscrow), no funds moved
+  - agent pays 40 to the approved payee:
+    `f0527af956366d993d5c830a52ca49b1a7c0361701a384e56d039183d408e17c`
+  - over-cap (101), unapproved payee (10), and over-threshold (80) attempts
+    all reverted in simulation (`Error(Contract, #9/#11/#12)`) — no tx
+    submitted, no funds moved
+  - owner approves 80:
+    `5a313359200fa88cc76a49c57dc229750dc5d571f52b2eaba5576c9aa8c596a8`
+  - agent pays approved 80:
+    `f2866540f055a79a29b24b46824c2ab67e131c1d34e3ed696ff766545845c14c`
+  - owner revokes:
+    `ad07fda1e3ae5d44142a15aa8795eadb54404c7ef72ffeea85ec194d39c35864`;
     further agent payment reverted (`Error(Contract, #6)` Revoked)
-  - final state: spent 120 / total cap 250, revoked
+  - final state before withdrawal: spent 120 / total cap 250, escrow 130,
+    revoked
+  - owner withdraws remaining 130:
+    `8e064f4bcc26c8b75c4c05ee36bd045077b060096899ed597c0e10db0bc59d95`
+    (escrow 0)
+
+**Superseded — do not use.** The first deployment
+(`CDEG2CHCISCL4VL3DO4ANBV6PWOTN3WNGA3EVYWBKXBYPPJZKUCHJELN`) pooled escrow per
+asset: anyone could create a mandate with a large cap and `withdraw_unspent`
+from funds other owners had escrowed. It must not hold funds.
 
 ## Build & test
 
