@@ -91,6 +91,22 @@ Current deployment (per-mandate escrow, deployed 15 Dec 2026):
 asset: anyone could create a mandate with a large cap and `withdraw_unspent`
 from funds other owners had escrowed. It must not hold funds.
 
+## Demo screenshots
+
+Captured 15 Dec 2026 from Stellar Expert and the Bridle app (local run
+configured with the new contract id):
+
+- `screenshots/01-contract-overview.jpeg` — contract history after the demo
+- `screenshots/02-deposit.jpeg` — owner deposits 250 into mandate 0's escrow
+- `screenshots/03-approve.jpeg` — owner approves the 80 payment
+- `screenshots/04-withdraw.jpeg` — owner withdraws the remaining 130
+- `screenshots/05-pay40.jpeg` — agent pays 40 under the caps
+- `screenshots/06-revoke.jpeg` — owner revokes the mandate
+- `screenshots/07-app-dashboard.jpeg` — Bridle Stellar dashboard
+- `screenshots/08-app-rules.jpeg` — Bridle rules list showing rule 0
+- `screenshots/09-app-create-rule.jpeg` — Bridle create-rule form
+- `screenshots/10-app-manage-rule.jpeg` — Bridle manage-rule actions
+
 ## Build & test
 
 ```sh
