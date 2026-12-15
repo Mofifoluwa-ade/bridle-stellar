@@ -8,7 +8,9 @@
 set -euo pipefail
 NETWORK="${NETWORK:-testnet}"
 # Optional: STELLAR_CONFIG_DIR for a non-default identity store.
-stellar() { command stellar ${STELLAR_CONFIG_DIR:+--config-dir "$STELLAR_CONFIG_DIR"} "$@"; }
+# A subshell body, not braces: with `set -e`, a failing `command` inside a
+# function called in a `cmd || true` list still exits the script in bash.
+stellar() ( command stellar ${STELLAR_CONFIG_DIR:+--config-dir "$STELLAR_CONFIG_DIR"} "$@" )
 : "${CONTRACT_ID:?set CONTRACT_ID}"
 : "${ASSET_ID:?set ASSET_ID (SAC address, e.g. native XLM SAC)}"
 
