@@ -95,9 +95,23 @@ owner and agent so indexers need no extra read. New errors: `Paused` (15),
 `InvalidWatchers` (20). `PaymentMade` carries the fee taken. `version()`
 returns 2.
 
-### Version 1 (live)
+### Version 2 (live)
 
-Current deployment (per-mandate escrow, deployed 15 Dec 2026):
+Current deployment (deployed 16 Dec 2026 from `main` at `1323bd3`):
+
+- Contract ID: `CCZRQSU3XTSUMBQSOMHYRJOEW5VCL5XR3OWWUM4A237ZDSW5HFL5IQHM`
+  ([Stellar Lab](https://lab.stellar.org/r/testnet/contract/CCZRQSU3XTSUMBQSOMHYRJOEW5VCL5XR3OWWUM4A237ZDSW5HFL5IQHM))
+- Admin: `GBU2SQRGJ3UGKANUFYCRNTVSVBBSHBQ7GCR7JGWFUAVDGJCHD5GV7YM7`
+- Wasm hash: `f566449ded833ced0e3883f99027309e8c0ee5792ddfa81c1ebbbdc2d4f7cbdd`
+- Wasm upload: `a7b4d17ee61b4edcb782fde48a6d72d7f11331c6ee37f85b8d358051bf46461e`
+- Deploy and constructor: `99c962e201665c8261834453cac79a541e7ab474472a34fd1ac80edffddf3ce1`
+- Checked after deploy: `version()` 2, `admin()` the deployer, `is_paused()` false,
+  `fee_config()` no fee. Code changes now go through `upgrade`, so the id stays fixed.
+
+### Version 1 (retired)
+
+Retired 16 Dec 2026. Its rules stay on chain, and owners can still `revoke` and `withdraw` them.
+Deployment (per-mandate escrow, deployed 15 Dec 2026):
 
 - Contract ID: `CDJA762DJFS2QSP3634CTGHCC6NGLXZKZE5WFCQUH4PTQXEVSHQOORJZ`
   ([Stellar Lab](https://lab.stellar.org/r/testnet/contract/CDJA762DJFS2QSP3634CTGHCC6NGLXZKZE5WFCQUH4PTQXEVSHQOORJZ))
