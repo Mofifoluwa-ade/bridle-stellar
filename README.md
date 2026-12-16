@@ -10,6 +10,11 @@ inside boundaries the owner set — and the owner can revoke instantly.
 
 Built fresh for **Stellar Hacks: Full Orbit** (Dec 2026). Testnet only.
 
+Current version: **2** — per-mandate escrow, admin pause and in-place
+upgrade, protocol fees (max 1%, snapshotted per rule), and rule watchers
+who can freeze a mandate. Live on testnet at
+`CCZRQSU3XTSUMBQSOMHYRJOEW5VCL5XR3OWWUM4A237ZDSW5HFL5IQHM` (see below).
+
 ## How it works
 
 1. Owner calls `create_mandate` on the `bridle_policy` contract with:
@@ -63,38 +68,6 @@ checks are the product; x402 is the intended caller.
 
 ## Testnet deployment
 
-### Version 2 (admin, pause, upgrade): to deploy
-
-Version 2 adds a constructor, so it gets a new contract id. After this one
-deploy, later code changes go through `upgrade` and the id stays fixed.
-Deploy from the Stellar deployer account and pass it as admin:
-
-```sh
-stellar contract build
-stellar contract deploy \
-  --wasm target/wasm32v1-none/release/bridle_policy.wasm \
-  --source <deployer identity> --network testnet \
-  -- --admin GBU2SQRGJ3UGKANUFYCRNTVSVBBSHBQ7GCR7JGWFUAVDGJCHD5GV7YM7
-```
-
-Later upgrades:
-
-```sh
-HASH=$(stellar contract upload --wasm target/wasm32v1-none/release/bridle_policy.wasm \
-  --source <deployer identity> --network testnet)
-stellar contract invoke --id <contract id> --source <deployer identity> \
-  --network testnet -- upgrade --wasm_hash "$HASH"
-```
-
-Emergency stop: `-- pause` (and `-- unpause`) with the same source.
-
-Other changes in version 2: `deposit` into an expired rule reverts with
-`Expired` (it could never pay out), and `MandateCreated` now carries the
-owner and agent so indexers need no extra read. New errors: `Paused` (15),
-`NoPendingAdmin` (16), `Frozen` (17), `NotWatcher` (18), `InvalidFee` (19),
-`InvalidWatchers` (20). `PaymentMade` carries the fee taken. `version()`
-returns 2.
-
 ### Version 2 (live)
 
 Current deployment (deployed 16 Dec 2026 from `main` at `1323bd3`):
@@ -106,7 +79,22 @@ Current deployment (deployed 16 Dec 2026 from `main` at `1323bd3`):
 - Wasm upload: `a7b4d17ee61b4edcb782fde48a6d72d7f11331c6ee37f85b8d358051bf46461e`
 - Deploy and constructor: `99c962e201665c8261834453cac79a541e7ab474472a34fd1ac80edffddf3ce1`
 - Checked after deploy: `version()` 2, `admin()` the deployer, `is_paused()` false,
-  `fee_config()` no fee. Code changes now go through `upgrade`, so the id stays fixed.
+  `fee_config()` no fee. Code changes now go through `upgrade`, so the id stays fixed:
+
+```sh
+HASH=$(stellar contract upload --wasm target/wasm32v1-none/release/bridle_policy.wasm \
+  --source <deployer identity> --network testnet)
+stellar contract invoke --id CCZRQSU3XTSUMBQSOMHYRJOEW5VCL5XR3OWWUM4A237ZDSW5HFL5IQHM \
+  --source <deployer identity> --network testnet -- upgrade --wasm_hash "$HASH"
+```
+
+Emergency stop: `-- pause` (and `-- unpause`) with the same source.
+
+Other version 2 changes: `deposit` into an expired rule reverts with
+`Expired` (it could never pay out), and `MandateCreated` carries the owner
+and agent so indexers need no extra read. New errors: `Paused` (15),
+`NoPendingAdmin` (16), `Frozen` (17), `NotWatcher` (18), `InvalidFee` (19),
+`InvalidWatchers` (20). `PaymentMade` carries the fee taken.
 
 ### Version 1 (retired)
 
@@ -156,8 +144,8 @@ from funds other owners had escrowed. It must not hold funds.
 
 ## Demo screenshots
 
-Captured 15 Dec 2026 from Stellar Expert and the Bridle app (local run
-configured with the new contract id):
+Captured 15 Dec 2026 from Stellar Expert and the Bridle app, against the
+version 1 deployment above (retired 16 Dec; the flow is unchanged in v2):
 
 - `screenshots/01-contract-overview.jpeg` — contract history after the demo
 - `screenshots/02-deposit.jpeg` — owner deposits 250 into mandate 0's escrow
@@ -184,7 +172,9 @@ stellar contract build
   expiry, revoke, review threshold + single-use approval, spent accounting,
   invalid params, per-mandate escrow (deposit, withdrawal, isolation
   between mandates, no draining by strangers), operator controls (pause
-  keeps exits open, admin-only pause and upgrade, two-step admin hand-over)
+  keeps exits open, admin-only pause and upgrade, two-step admin hand-over),
+  fees (snapshot per rule, cap-exempt, max 1%) and watchers (freeze/unfreeze,
+  hold bounds) — 38 tests
 - `scripts/demo.sh` — testnet demo
 
 ## Limitations (MVP, stated plainly)
