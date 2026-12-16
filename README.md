@@ -53,10 +53,10 @@ who can freeze a mandate. Live on testnet at
 The agent never holds the funds and never holds a key that can move them
 outside the mandate. That is the whole point.
 
-## Demo (testnet)
+## End-to-end verification (testnet)
 
 Identities `bridle-owner`, `bridle-agent`, `bridle-payee`,
-`bridle-stranger` funded via friendbot. `scripts/demo.sh` runs the full story: create mandate → deposit 250 →
+`bridle-stranger` funded via friendbot. `scripts/demo.sh` runs the full flow end to end: create mandate → deposit 250 →
 stranger tries to withdraw it ✗ →
 agent pays 40 ✓ → agent tries 101 (over cap) ✗ → unapproved payee ✗ →
 over review threshold ✗ → owner approves exact payment → agent pays 80 ✓ →
@@ -109,7 +109,7 @@ Deployment (per-mandate escrow, deployed 15 Dec 2026):
   its own asset.
   Deploy the wasm, then call `create_mandate` (each mandate names its own
   asset) and fund it with `deposit`.
-- Demo transactions (15 Dec 2026, amounts in stroops):
+- End-to-end transactions (15 Dec 2026, amounts in stroops):
   - deploy: `40572bbaba2d2c1ddc7849914aa3672014538ae64a5da7747c4c25b963c65c6e`
   - create mandate 0 (per-tx cap 100, total cap 250, review > 60):
     `3e609d515f33c086a8613147405114079d82f79df0042d0ddcbf7395dc554247`
@@ -142,12 +142,12 @@ Deployment (per-mandate escrow, deployed 15 Dec 2026):
 asset: anyone could create a mandate with a large cap and `withdraw_unspent`
 from funds other owners had escrowed. It must not hold funds.
 
-## Demo screenshots
+## Screenshots
 
 Captured 15 Dec 2026 from Stellar Expert and the Bridle app, against the
 version 1 deployment above (retired 16 Dec; the flow is unchanged in v2):
 
-- `screenshots/01-contract-overview.jpeg` — contract history after the demo
+- `screenshots/01-contract-overview.jpeg` — contract history after the end-to-end run
 - `screenshots/02-deposit.jpeg` — owner deposits 250 into mandate 0's escrow
 - `screenshots/03-approve.jpeg` — owner approves the 80 payment
 - `screenshots/04-withdraw.jpeg` — owner withdraws the remaining 130
@@ -175,7 +175,7 @@ stellar contract build
   keeps exits open, admin-only pause and upgrade, two-step admin hand-over),
   fees (snapshot per rule, cap-exempt, max 1%) and watchers (freeze/unfreeze,
   hold bounds) — 38 tests
-- `scripts/demo.sh` — testnet demo
+- `scripts/demo.sh` — end-to-end testnet verification script
 
 ## Limitations (MVP, stated plainly)
 
@@ -185,7 +185,7 @@ stellar contract build
   their last use; an untouched mandate past that needs a restore.
 - One asset per mandate; create multiple mandates for multiple assets.
 - The Bridle app (usebridle.xyz, Stellar rail) is the frontend; this repo
-  also ships a CLI demo script.
+  also ships a CLI verification script.
 - The admin can pause and upgrade. Pausing never blocks owners from
   revoking or withdrawing, but an upgrade replaces the code, so the admin
   key must be kept safe.
