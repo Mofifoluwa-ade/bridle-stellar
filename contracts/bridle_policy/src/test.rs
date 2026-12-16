@@ -10,6 +10,7 @@ struct Fixture {
     agent: Address,
     payee: Address,
     stranger: Address,
+    admin: Address,
     mandate_id: u64,
 }
 
@@ -27,7 +28,8 @@ fn setup() -> Fixture {
 
     let sac = env.register_stellar_asset_contract_v2(owner.clone());
     let token = sac.address();
-    let contract_id = env.register(BridlePolicy, ());
+    let admin = Address::generate(&env);
+    let contract_id = env.register(BridlePolicy, (admin.clone(),));
     let client = BridlePolicyClient::new(&env, &contract_id);
 
     token::StellarAssetClient::new(&env, &token).mint(&owner, &1_000);
@@ -52,6 +54,7 @@ fn setup() -> Fixture {
         agent,
         payee,
         stranger,
+        admin,
         mandate_id,
     }
 }
@@ -424,4 +427,105 @@ fn expired_mandate_owner_can_still_withdraw() {
     f.env.ledger().set_timestamp(1_700_000_000 + 10_000);
     f.client.withdraw_unspent(&f.mandate_id, &250);
     assert_eq!(balance(&f, &f.owner), 1_000);
+}
+
+// ---- operator controls -------------------------------------------------
+
+#[test]
+fn admin_and_version_are_set_at_deploy() {
+    let f = setup();
+    assert_eq!(f.client.admin(), f.admin);
+    assert_eq!(f.client.version(), 2);
+    assert!(!f.client.is_paused());
+}
+
+#[test]
+fn pause_blocks_new_activity_but_owners_can_still_exit() {
+    let f = setup();
+    f.client.pause();
+    assert!(f.client.is_paused());
+
+    assert_eq!(f.client.try_propose_payment(&f.mandate_id, &f.payee, &10), Err(Ok(Error::Paused)));
+    assert_eq!(f.client.try_deposit(&f.mandate_id, &10), Err(Ok(Error::Paused)));
+    assert_eq!(f.client.try_approve_payment(&f.mandate_id, &f.payee, &80), Err(Ok(Error::Paused)));
+    assert_eq!(
+        f.client.try_create_mandate(
+            &f.owner,
+            &f.agent,
+            &f.token,
+            &10,
+            &20,
+            &Vec::from_array(&f.env, [f.payee.clone()]),
+            &(1_700_000_000 + 60),
+            &0,
+        ),
+        Err(Ok(Error::Paused))
+    );
+
+    // Exits stay open.
+    f.client.withdraw_unspent(&f.mandate_id, &50);
+    assert_eq!(f.client.escrow(&f.mandate_id), 200);
+    f.client.revoke(&f.mandate_id);
+
+    f.client.unpause();
+    assert!(!f.client.is_paused());
+}
+
+#[test]
+fn unpause_restores_payments() {
+    let f = setup();
+    f.client.pause();
+    f.client.unpause();
+    f.client.propose_payment(&f.mandate_id, &f.payee, &10);
+    assert_eq!(balance(&f, &f.payee), 10);
+}
+
+#[test]
+fn pause_and_upgrade_need_the_admin() {
+    let f = setup();
+    f.client.pause();
+    let auths = f.env.auths();
+    assert_eq!(auths.len(), 1);
+    assert_eq!(auths[0].0, f.admin);
+}
+
+#[test]
+#[should_panic]
+fn stranger_cannot_pause() {
+    let env = Env::default();
+    let admin = Address::generate(&env);
+    let id = env.register(BridlePolicy, (admin,));
+    // No auth mocked: the admin did not sign, so pause must fail.
+    BridlePolicyClient::new(&env, &id).pause();
+}
+
+#[test]
+#[should_panic]
+fn stranger_cannot_upgrade() {
+    let env = Env::default();
+    let admin = Address::generate(&env);
+    let id = env.register(BridlePolicy, (admin,));
+    BridlePolicyClient::new(&env, &id).upgrade(&soroban_sdk::BytesN::from_array(&env, &[7u8; 32]));
+}
+
+#[test]
+fn admin_handover_is_two_step() {
+    let f = setup();
+    assert_eq!(f.client.try_accept_admin(), Err(Ok(Error::NoPendingAdmin)));
+    let next = Address::generate(&f.env);
+    f.client.propose_admin(&next);
+    assert_eq!(f.client.admin(), f.admin); // unchanged until accepted
+    f.client.accept_admin();
+    assert_eq!(f.env.auths()[0].0, next);
+    assert_eq!(f.client.admin(), next);
+    assert_eq!(f.client.try_accept_admin(), Err(Ok(Error::NoPendingAdmin)));
+}
+
+#[test]
+fn expired_rule_takes_no_deposits() {
+    let f = setup();
+    f.env.ledger().set_timestamp(1_700_000_000 + 3_600);
+    assert_eq!(f.client.try_deposit(&f.mandate_id, &10), Err(Ok(Error::Expired)));
+    // The owner can still take the money back.
+    f.client.withdraw_unspent(&f.mandate_id, &250);
 }

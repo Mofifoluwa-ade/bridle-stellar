@@ -13,9 +13,17 @@
 //! and credits that mandate's `escrow`; payments and `withdraw_unspent`
 //! only ever draw from that mandate's own `escrow`. Tokens sent to the
 //! contract any other way are not credited to any mandate.
+//!
+//! Operator controls (admin set at deploy): `pause` stops new rules,
+//! deposits, approvals and agent payments; `revoke` and `withdraw_unspent`
+//! always keep working, so owners can get their money out while paused.
+//! `upgrade` swaps the code in place, so the contract id and every rule
+//! stay the same. Admin hand-over is two-step (`propose_admin`, then the
+//! new admin calls `accept_admin`).
 
 use soroban_sdk::{
-    contract, contracterror, contractevent, contractimpl, contracttype, token, Address, Env, Vec,
+    contract, contracterror, contractevent, contractimpl, contracttype, token, Address, BytesN, Env,
+    Vec,
 };
 
 #[contracterror]
@@ -37,6 +45,10 @@ pub enum Error {
     NotOwner = 13,
     /// The mandate's own escrow does not cover the payment/withdrawal.
     InsufficientEscrow = 14,
+    /// The operator paused the contract. Revoke and withdraw still work.
+    Paused = 15,
+    /// `accept_admin` was called with no hand-over in progress.
+    NoPendingAdmin = 16,
 }
 
 #[contracttype]
@@ -73,7 +85,13 @@ enum DataKey {
     NextId,
     Mandate(u64),
     Approval(u64),
+    Admin,
+    PendingAdmin,
+    Paused,
 }
+
+/// Bumped with each deployed code change, so callers can tell versions apart.
+const VERSION: u32 = 2;
 
 const MAX_PAYEES: u32 = 20;
 
@@ -87,6 +105,8 @@ pub struct MandateCreated {
     #[topic]
     pub mandate_id: u64,
     pub per_tx_cap: i128,
+    pub owner: Address,
+    pub agent: Address,
 }
 
 #[contractevent]
@@ -126,11 +146,90 @@ pub struct Withdrawn {
     pub escrow: i128,
 }
 
+#[contractevent]
+pub struct ContractPaused {
+    pub paused: bool,
+}
+
+#[contractevent]
+pub struct ContractUpgraded {
+    pub wasm_hash: BytesN<32>,
+}
+
+#[contractevent]
+pub struct AdminChanged {
+    pub admin: Address,
+}
+
 #[contract]
 pub struct BridlePolicy;
 
 #[contractimpl]
 impl BridlePolicy {
+    /// Runs once at deploy: records the operator (admin) account.
+    pub fn __constructor(env: Env, admin: Address) {
+        env.storage().instance().set(&DataKey::Admin, &admin);
+        Self::bump_instance(&env);
+    }
+
+    pub fn version() -> u32 {
+        VERSION
+    }
+
+    pub fn admin(env: Env) -> Address {
+        Self::admin_of(&env)
+    }
+
+    pub fn is_paused(env: Env) -> bool {
+        env.storage().instance().get(&DataKey::Paused).unwrap_or(false)
+    }
+
+    /// Admin stops new rules, deposits, approvals and agent payments.
+    /// Owners can still revoke and withdraw.
+    pub fn pause(env: Env) {
+        Self::admin_of(&env).require_auth();
+        env.storage().instance().set(&DataKey::Paused, &true);
+        Self::bump_instance(&env);
+        ContractPaused { paused: true }.publish(&env);
+    }
+
+    pub fn unpause(env: Env) {
+        Self::admin_of(&env).require_auth();
+        env.storage().instance().set(&DataKey::Paused, &false);
+        Self::bump_instance(&env);
+        ContractPaused { paused: false }.publish(&env);
+    }
+
+    /// Admin replaces the contract code with an uploaded wasm. The id,
+    /// rules and escrow balances are kept.
+    pub fn upgrade(env: Env, wasm_hash: BytesN<32>) {
+        Self::admin_of(&env).require_auth();
+        env.deployer().update_current_contract_wasm(wasm_hash.clone());
+        ContractUpgraded { wasm_hash }.publish(&env);
+    }
+
+    /// Step one of an admin hand-over. Nothing changes until `accept_admin`.
+    pub fn propose_admin(env: Env, new_admin: Address) {
+        Self::admin_of(&env).require_auth();
+        env.storage().instance().set(&DataKey::PendingAdmin, &new_admin);
+        Self::bump_instance(&env);
+    }
+
+    /// Step two: the proposed account signs to take over.
+    pub fn accept_admin(env: Env) -> Result<(), Error> {
+        let pending: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingAdmin)
+            .ok_or(Error::NoPendingAdmin)?;
+        pending.require_auth();
+        env.storage().instance().set(&DataKey::Admin, &pending);
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        Self::bump_instance(&env);
+        AdminChanged { admin: pending }.publish(&env);
+        Ok(())
+    }
+
     /// Owner creates a mandate with an empty escrow. Fund it with
     /// `deposit`; the mandate bounds how the agent can draw that escrow
     /// down. Returns the mandate id.
@@ -147,6 +246,7 @@ impl BridlePolicy {
         review_threshold: i128,
     ) -> Result<u64, Error> {
         owner.require_auth();
+        Self::require_not_paused(&env)?;
         if per_tx_cap <= 0 || total_cap <= 0 || per_tx_cap > total_cap || review_threshold < 0 {
             return Err(Error::InvalidCap);
         }
@@ -177,7 +277,13 @@ impl BridlePolicy {
         Self::save(&env, id, &mandate);
         env.storage().instance().set(&DataKey::NextId, &(id + 1));
         Self::bump_instance(&env);
-        MandateCreated { mandate_id: id, per_tx_cap: mandate.per_tx_cap }.publish(&env);
+        MandateCreated {
+            mandate_id: id,
+            per_tx_cap: mandate.per_tx_cap,
+            owner: mandate.owner.clone(),
+            agent: mandate.agent.clone(),
+        }
+        .publish(&env);
         Ok(id)
     }
 
@@ -186,8 +292,13 @@ impl BridlePolicy {
     pub fn deposit(env: Env, mandate_id: u64, amount: i128) -> Result<i128, Error> {
         let mut mandate = Self::load(&env, mandate_id)?;
         mandate.owner.require_auth();
+        Self::require_not_paused(&env)?;
         if mandate.revoked {
             return Err(Error::Revoked);
+        }
+        // An expired rule can never pay out, so new money would only sit there.
+        if env.ledger().timestamp() >= mandate.expiry {
+            return Err(Error::Expired);
         }
         if amount <= 0 {
             return Err(Error::InvalidAmount);
@@ -217,6 +328,7 @@ impl BridlePolicy {
     ) -> Result<i128, Error> {
         let mut mandate = Self::load(&env, mandate_id)?;
         mandate.agent.require_auth();
+        Self::require_not_paused(&env)?;
 
         if mandate.revoked {
             return Err(Error::Revoked);
@@ -275,6 +387,7 @@ impl BridlePolicy {
     ) -> Result<(), Error> {
         let mandate = Self::load(&env, mandate_id)?;
         mandate.owner.require_auth();
+        Self::require_not_paused(&env)?;
         if mandate.revoked {
             return Err(Error::Revoked);
         }
@@ -365,6 +478,20 @@ impl BridlePolicy {
         env.storage()
             .persistent()
             .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+    }
+
+    fn admin_of(env: &Env) -> Address {
+        env.storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("admin is set at deploy")
+    }
+
+    fn require_not_paused(env: &Env) -> Result<(), Error> {
+        if env.storage().instance().get(&DataKey::Paused).unwrap_or(false) {
+            return Err(Error::Paused);
+        }
+        Ok(())
     }
 
     fn bump_instance(env: &Env) {

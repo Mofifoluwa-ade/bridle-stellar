@@ -30,6 +30,12 @@ Built fresh for **Stellar Hacks: Full Orbit** (Dec 2026). Testnet only.
 3. Owner can `approve_payment` (exact payee + amount, single use),
    `revoke` the mandate at any time, and `withdraw_unspent` from that
    mandate's escrow (also after revoke or expiry).
+4. The operator (admin, set at deploy) can `pause` the contract: new
+   rules, deposits, approvals and agent payments stop with `Paused`, while
+   `revoke` and `withdraw_unspent` keep working so owners can always get
+   their money out. `upgrade(wasm_hash)` swaps the code in place: the
+   contract id, rules and escrow balances stay the same. Admin hand-over is
+   two-step: `propose_admin`, then the new admin calls `accept_admin`.
 
 The agent never holds the funds and never holds a key that can move them
 outside the mandate. That is the whole point.
@@ -49,13 +55,46 @@ checks are the product; x402 is the intended caller.
 
 ## Testnet deployment
 
+### Version 2 (admin, pause, upgrade): to deploy
+
+Version 2 adds a constructor, so it gets a new contract id. After this one
+deploy, later code changes go through `upgrade` and the id stays fixed.
+Deploy from the Stellar deployer account and pass it as admin:
+
+```sh
+stellar contract build
+stellar contract deploy \
+  --wasm target/wasm32v1-none/release/bridle_policy.wasm \
+  --source <deployer identity> --network testnet \
+  -- --admin GBU2SQRGJ3UGKANUFYCRNTVSVBBSHBQ7GCR7JGWFUAVDGJCHD5GV7YM7
+```
+
+Later upgrades:
+
+```sh
+HASH=$(stellar contract upload --wasm target/wasm32v1-none/release/bridle_policy.wasm \
+  --source <deployer identity> --network testnet)
+stellar contract invoke --id <contract id> --source <deployer identity> \
+  --network testnet -- upgrade --wasm_hash "$HASH"
+```
+
+Emergency stop: `-- pause` (and `-- unpause`) with the same source.
+
+Other changes in version 2: `deposit` into an expired rule reverts with
+`Expired` (it could never pay out), and `MandateCreated` now carries the
+owner and agent so indexers need no extra read. New errors: `Paused` (15),
+`NoPendingAdmin` (16). `version()` returns 2.
+
+### Version 1 (live)
+
 Current deployment (per-mandate escrow, deployed 15 Dec 2026):
 
 - Contract ID: `CDJA762DJFS2QSP3634CTGHCC6NGLXZKZE5WFCQUH4PTQXEVSHQOORJZ`
   ([Stellar Lab](https://lab.stellar.org/r/testnet/contract/CDJA762DJFS2QSP3634CTGHCC6NGLXZKZE5WFCQUH4PTQXEVSHQOORJZ))
 - Wasm hash: `8c27ab084bcf8b62e67d5d74a942ff1350f4cc5f79657fcd5910c7b81b772722`
 - Asset (native XLM SAC): `CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC`
-- No constructor or `initialize`: the contract has no global admin or asset.
+- Version 1 has no constructor, admin, pause or upgrade. Each mandate names
+  its own asset.
   Deploy the wasm, then call `create_mandate` (each mandate names its own
   asset) and fund it with `deposit`.
 - Demo transactions (15 Dec 2026, amounts in stroops):
@@ -120,7 +159,8 @@ stellar contract build
 - `contracts/bridle_policy/src/test.rs` — tests: caps, payee allowlist,
   expiry, revoke, review threshold + single-use approval, spent accounting,
   invalid params, per-mandate escrow (deposit, withdrawal, isolation
-  between mandates, no draining by strangers)
+  between mandates, no draining by strangers), operator controls (pause
+  keeps exits open, admin-only pause and upgrade, two-step admin hand-over)
 - `scripts/demo.sh` — testnet demo
 
 ## Limitations (MVP, stated plainly)
@@ -130,5 +170,9 @@ stellar contract build
 - Mandates and approvals are persistent entries kept alive ~30 days from
   their last use; an untouched mandate past that needs a restore.
 - One asset per mandate; create multiple mandates for multiple assets.
-- No frontend yet — CLI/demo script only.
+- The Bridle app (usebridle.xyz, Stellar rail) is the frontend; this repo
+  also ships a CLI demo script.
+- The admin can pause and upgrade. Pausing never blocks owners from
+  revoking or withdrawing, but an upgrade replaces the code, so the admin
+  key must be kept safe.
 - Not audited. Testnet only; do not use with real funds.
