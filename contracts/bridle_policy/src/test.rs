@@ -529,3 +529,121 @@ fn expired_rule_takes_no_deposits() {
     // The owner can still take the money back.
     f.client.withdraw_unspent(&f.mandate_id, &250);
 }
+
+// ---- fees ----------------------------------------------------------------
+
+#[test]
+fn default_has_no_fee() {
+    let f = setup();
+    assert_eq!(f.client.fee_config(), (0, None));
+    assert_eq!(f.client.get_mandate(&f.mandate_id).fee_bps, 0);
+    f.client.propose_payment(&f.mandate_id, &f.payee, &50);
+    assert_eq!(balance(&f, &f.payee), 50);
+    assert_eq!(f.client.escrow(&f.mandate_id), 200);
+}
+
+#[test]
+fn fee_applies_only_to_rules_created_after_it_is_set() {
+    let f = setup();
+    let treasury = Address::generate(&f.env);
+    f.client.set_fee(&100, &treasury); // 1%
+    // The existing rule keeps its zero rate.
+    f.client.propose_payment(&f.mandate_id, &f.payee, &50);
+    assert_eq!(balance(&f, &treasury), 0);
+
+    let id = mandate_for(&f, &f.owner, &f.agent, &f.payee, 1_000);
+    assert_eq!(f.client.get_mandate(&id).fee_bps, 100);
+    f.client.deposit(&id, &303);
+    f.client.propose_payment(&id, &f.payee, &300);
+    assert_eq!(balance(&f, &treasury), 3);
+    assert_eq!(f.client.escrow(&id), 0);
+    // Caps count only the payment, not the fee.
+    assert_eq!(f.client.get_mandate(&id).spent, 300);
+}
+
+#[test]
+fn fee_must_be_covered_by_escrow() {
+    let f = setup();
+    let treasury = Address::generate(&f.env);
+    f.client.set_fee(&100, &treasury);
+    let id = mandate_for(&f, &f.owner, &f.agent, &f.payee, 1_000);
+    f.client.deposit(&id, &300);
+    assert_eq!(f.client.try_propose_payment(&id, &f.payee, &300), Err(Ok(Error::InsufficientEscrow)));
+}
+
+#[test]
+fn fee_is_capped_at_one_percent() {
+    let f = setup();
+    let treasury = Address::generate(&f.env);
+    assert_eq!(f.client.try_set_fee(&101, &treasury), Err(Ok(Error::InvalidFee)));
+}
+
+// ---- watchers ------------------------------------------------------------
+
+fn watcher_setup(f: &Fixture) -> Address {
+    let w = Address::generate(&f.env);
+    f.client.set_watchers(&f.mandate_id, &Vec::from_array(&f.env, [w.clone()]), &600);
+    w
+}
+
+#[test]
+fn watcher_freeze_stops_payments_until_hold_ends() {
+    let f = setup();
+    let w = watcher_setup(&f);
+    let until = f.client.freeze(&f.mandate_id, &w);
+    assert_eq!(until, 1_700_000_000 + 600);
+    assert_eq!(f.client.try_propose_payment(&f.mandate_id, &f.payee, &10), Err(Ok(Error::Frozen)));
+    // Owner can still exit while frozen.
+    f.client.withdraw_unspent(&f.mandate_id, &10);
+    f.env.ledger().set_timestamp(1_700_000_000 + 600);
+    f.client.propose_payment(&f.mandate_id, &f.payee, &10);
+}
+
+#[test]
+fn owner_can_unfreeze_early() {
+    let f = setup();
+    let w = watcher_setup(&f);
+    f.client.freeze(&f.mandate_id, &w);
+    f.client.unfreeze(&f.mandate_id);
+    f.client.propose_payment(&f.mandate_id, &f.payee, &10);
+}
+
+#[test]
+fn only_watchers_can_freeze() {
+    let f = setup();
+    watcher_setup(&f);
+    assert_eq!(f.client.try_freeze(&f.mandate_id, &f.stranger), Err(Ok(Error::NotWatcher)));
+    assert_eq!(f.client.try_freeze(&f.mandate_id, &f.agent), Err(Ok(Error::NotWatcher)));
+}
+
+#[test]
+fn refreezing_never_reaches_past_one_hold() {
+    let f = setup();
+    let w = watcher_setup(&f);
+    f.client.freeze(&f.mandate_id, &w);
+    f.env.ledger().set_timestamp(1_700_000_000 + 300);
+    assert_eq!(f.client.freeze(&f.mandate_id, &w), 1_700_000_000 + 300 + 600);
+}
+
+#[test]
+fn watcher_limits() {
+    let f = setup();
+    let mut many = Vec::new(&f.env);
+    for _ in 0..6 {
+        many.push_back(Address::generate(&f.env));
+    }
+    assert_eq!(f.client.try_set_watchers(&f.mandate_id, &many, &600), Err(Ok(Error::InvalidWatchers)));
+    let one = Vec::from_array(&f.env, [Address::generate(&f.env)]);
+    assert_eq!(f.client.try_set_watchers(&f.mandate_id, &one, &30), Err(Ok(Error::InvalidWatchers)));
+    assert_eq!(f.client.try_set_watchers(&f.mandate_id, &one, &(8 * 24 * 3600)), Err(Ok(Error::InvalidWatchers)));
+    // Clearing the list is always allowed.
+    f.client.set_watchers(&f.mandate_id, &Vec::new(&f.env), &0);
+    assert_eq!(f.client.get_mandate(&f.mandate_id).hold_secs, 0);
+}
+
+#[test]
+fn set_watchers_needs_the_owner() {
+    let f = setup();
+    watcher_setup(&f);
+    assert_eq!(f.env.auths()[0].0, f.owner);
+}

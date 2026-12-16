@@ -456,6 +456,30 @@
                   },
                   {
                     "key": {
+                      "symbol": "fee_bps"
+                    },
+                    "val": {
+                      "u32": 0
+                    }
+                  },
+                  {
+                    "key": {
+                      "symbol": "frozen_until"
+                    },
+                    "val": {
+                      "u64": "0"
+                    }
+                  },
+                  {
+                    "key": {
+                      "symbol": "hold_secs"
+                    },
+                    "val": {
+                      "u64": "0"
+                    }
+                  },
+                  {
+                    "key": {
                       "symbol": "owner"
                     },
                     "val": {
@@ -512,6 +536,14 @@
                     },
                     "val": {
                       "i128": "250"
+                    }
+                  },
+                  {
+                    "key": {
+                      "symbol": "watchers"
+                    },
+                    "val": {
+                      "vec": []
                     }
                   }
                 ]
@@ -576,6 +608,30 @@
                   },
                   {
                     "key": {
+                      "symbol": "fee_bps"
+                    },
+                    "val": {
+                      "u32": 0
+                    }
+                  },
+                  {
+                    "key": {
+                      "symbol": "frozen_until"
+                    },
+                    "val": {
+                      "u64": "0"
+                    }
+                  },
+                  {
+                    "key": {
+                      "symbol": "hold_secs"
+                    },
+                    "val": {
+                      "u64": "0"
+                    }
+                  },
+                  {
+                    "key": {
                       "symbol": "owner"
                     },
                     "val": {
@@ -632,6 +688,14 @@
                     },
                     "val": {
                       "i128": "500"
+                    }
+                  },
+                  {
+                    "key": {
+                      "symbol": "watchers"
+                    },
+                    "val": {
+                      "vec": []
                     }
                   }
                 ]

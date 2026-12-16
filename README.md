@@ -36,6 +36,14 @@ Built fresh for **Stellar Hacks: Full Orbit** (Dec 2026). Testnet only.
    their money out. `upgrade(wasm_hash)` swaps the code in place: the
    contract id, rules and escrow balances stay the same. Admin hand-over is
    two-step: `propose_admin`, then the new admin calls `accept_admin`.
+5. Fees: the admin can `set_fee(fee_bps, fee_to)`, at most 1%. Each rule
+   keeps the rate it was created with, so a change never alters an
+   existing rule. The fee comes out of the rule's escrow on top of the
+   payment and does not count toward the caps. Default: no fee.
+6. Watchers: the owner can `set_watchers(mandate_id, watchers, hold_secs)`
+   (up to 5 accounts, hold 1 minute to 7 days). A watcher can `freeze` the
+   rule, which stops agent payments for one hold time; the owner can
+   `unfreeze` early or revoke. Watchers never move money.
 
 The agent never holds the funds and never holds a key that can move them
 outside the mandate. That is the whole point.
@@ -83,7 +91,9 @@ Emergency stop: `-- pause` (and `-- unpause`) with the same source.
 Other changes in version 2: `deposit` into an expired rule reverts with
 `Expired` (it could never pay out), and `MandateCreated` now carries the
 owner and agent so indexers need no extra read. New errors: `Paused` (15),
-`NoPendingAdmin` (16). `version()` returns 2.
+`NoPendingAdmin` (16), `Frozen` (17), `NotWatcher` (18), `InvalidFee` (19),
+`InvalidWatchers` (20). `PaymentMade` carries the fee taken. `version()`
+returns 2.
 
 ### Version 1 (live)
 

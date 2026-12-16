@@ -20,6 +20,17 @@
 //! `upgrade` swaps the code in place, so the contract id and every rule
 //! stay the same. Admin hand-over is two-step (`propose_admin`, then the
 //! new admin calls `accept_admin`).
+//!
+//! Fees: the admin can set a protocol fee in basis points (at most 1%) and
+//! where it goes. Each rule keeps the fee rate it was created with, so a
+//! later change never alters the cost of an existing rule. The fee is paid
+//! from the rule's escrow on top of the payment and does not count toward
+//! the rule's caps. The default is no fee.
+//!
+//! Watchers: the owner can name up to 5 watcher accounts and a hold time.
+//! A watcher can `freeze` the rule, which stops agent payments until the
+//! hold time passes or the owner calls `unfreeze`. A watcher can never
+//! move money, change caps, or extend a freeze past one hold time from now.
 
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, token, Address, BytesN, Env,
@@ -49,6 +60,14 @@ pub enum Error {
     Paused = 15,
     /// `accept_admin` was called with no hand-over in progress.
     NoPendingAdmin = 16,
+    /// A watcher froze this rule; agent payments wait until it ends.
+    Frozen = 17,
+    /// Only one of the rule's watchers can freeze it.
+    NotWatcher = 18,
+    /// Fee above 1%, or a fee with no fee account.
+    InvalidFee = 19,
+    /// More than 5 watchers, or a hold time outside 1 minute to 7 days.
+    InvalidWatchers = 20,
 }
 
 #[contracttype]
@@ -69,6 +88,14 @@ pub struct Mandate {
     /// Tokens escrowed for this mandate only (deposits minus payments and
     /// withdrawals). Never shared with other mandates.
     pub escrow: i128,
+    /// Protocol fee rate (basis points) fixed when the rule was created.
+    pub fee_bps: u32,
+    /// Accounts that may freeze the rule. Empty means no watchers.
+    pub watchers: Vec<Address>,
+    /// How long one freeze lasts, in seconds.
+    pub hold_secs: u64,
+    /// Agent payments are refused until this timestamp. 0 = not frozen.
+    pub frozen_until: u64,
 }
 
 /// A one-time owner approval for a single over-threshold payment.
@@ -88,7 +115,14 @@ enum DataKey {
     Admin,
     PendingAdmin,
     Paused,
+    FeeBps,
+    FeeTo,
 }
+
+const MAX_FEE_BPS: u32 = 100;
+const MAX_WATCHERS: u32 = 5;
+const MIN_HOLD_SECS: u64 = 60;
+const MAX_HOLD_SECS: u64 = 7 * 24 * 60 * 60;
 
 /// Bumped with each deployed code change, so callers can tell versions apart.
 const VERSION: u32 = 2;
@@ -115,6 +149,35 @@ pub struct PaymentMade {
     pub mandate_id: u64,
     pub payee: Address,
     pub amount: i128,
+    pub fee: i128,
+}
+
+#[contractevent]
+pub struct RuleFrozen {
+    #[topic]
+    pub mandate_id: u64,
+    pub watcher: Address,
+    pub until: u64,
+}
+
+#[contractevent]
+pub struct RuleUnfrozen {
+    #[topic]
+    pub mandate_id: u64,
+}
+
+#[contractevent]
+pub struct WatchersSet {
+    #[topic]
+    pub mandate_id: u64,
+    pub watchers: Vec<Address>,
+    pub hold_secs: u64,
+}
+
+#[contractevent]
+pub struct FeeSet {
+    pub fee_bps: u32,
+    pub fee_to: Address,
 }
 
 #[contractevent]
@@ -208,6 +271,84 @@ impl BridlePolicy {
         ContractUpgraded { wasm_hash }.publish(&env);
     }
 
+    /// Admin sets the fee for rules created from now on (at most 1%) and
+    /// the account fees are paid to. Existing rules keep their own rate.
+    pub fn set_fee(env: Env, fee_bps: u32, fee_to: Address) -> Result<(), Error> {
+        Self::admin_of(&env).require_auth();
+        if fee_bps > MAX_FEE_BPS {
+            return Err(Error::InvalidFee);
+        }
+        env.storage().instance().set(&DataKey::FeeBps, &fee_bps);
+        env.storage().instance().set(&DataKey::FeeTo, &fee_to);
+        Self::bump_instance(&env);
+        FeeSet { fee_bps, fee_to }.publish(&env);
+        Ok(())
+    }
+
+    /// Current fee rate for new rules, and where fees go (None = no fee account yet).
+    pub fn fee_config(env: Env) -> (u32, Option<Address>) {
+        (
+            env.storage().instance().get(&DataKey::FeeBps).unwrap_or(0),
+            env.storage().instance().get(&DataKey::FeeTo),
+        )
+    }
+
+    /// Owner names up to 5 watchers and how long one freeze lasts. An empty
+    /// list removes all watchers. Replaces any earlier list.
+    pub fn set_watchers(
+        env: Env,
+        mandate_id: u64,
+        watchers: Vec<Address>,
+        hold_secs: u64,
+    ) -> Result<(), Error> {
+        let mut mandate = Self::load(&env, mandate_id)?;
+        mandate.owner.require_auth();
+        if mandate.revoked {
+            return Err(Error::Revoked);
+        }
+        if watchers.len() > MAX_WATCHERS
+            || (!watchers.is_empty() && !(MIN_HOLD_SECS..=MAX_HOLD_SECS).contains(&hold_secs))
+        {
+            return Err(Error::InvalidWatchers);
+        }
+        mandate.hold_secs = if watchers.is_empty() { 0 } else { hold_secs };
+        mandate.watchers = watchers.clone();
+        Self::save(&env, mandate_id, &mandate);
+        WatchersSet { mandate_id, watchers, hold_secs: mandate.hold_secs }.publish(&env);
+        Ok(())
+    }
+
+    /// A watcher stops agent payments on this rule for one hold time from
+    /// now. Calling again while frozen restarts the hold from now; it can
+    /// never reach further than one hold time ahead.
+    pub fn freeze(env: Env, mandate_id: u64, watcher: Address) -> Result<u64, Error> {
+        watcher.require_auth();
+        let mut mandate = Self::load(&env, mandate_id)?;
+        if !mandate.watchers.contains(&watcher) {
+            return Err(Error::NotWatcher);
+        }
+        if mandate.revoked {
+            return Err(Error::Revoked);
+        }
+        let until = env.ledger().timestamp().saturating_add(mandate.hold_secs);
+        if until > mandate.frozen_until {
+            mandate.frozen_until = until;
+        }
+        Self::save(&env, mandate_id, &mandate);
+        RuleFrozen { mandate_id, watcher, until: mandate.frozen_until }.publish(&env);
+        Ok(mandate.frozen_until)
+    }
+
+    /// Owner lifts a freeze early.
+    pub fn unfreeze(env: Env, mandate_id: u64) -> Result<(), Error> {
+        let mut mandate = Self::load(&env, mandate_id)?;
+        mandate.owner.require_auth();
+        mandate.frozen_until = 0;
+        Self::save(&env, mandate_id, &mandate);
+        RuleUnfrozen { mandate_id }.publish(&env);
+        Ok(())
+    }
+
     /// Step one of an admin hand-over. Nothing changes until `accept_admin`.
     pub fn propose_admin(env: Env, new_admin: Address) {
         Self::admin_of(&env).require_auth();
@@ -273,6 +414,10 @@ impl BridlePolicy {
             spent: 0,
             revoked: false,
             escrow: 0,
+            fee_bps: env.storage().instance().get(&DataKey::FeeBps).unwrap_or(0),
+            watchers: Vec::new(&env),
+            hold_secs: 0,
+            frozen_until: 0,
         };
         Self::save(&env, id, &mandate);
         env.storage().instance().set(&DataKey::NextId, &(id + 1));
@@ -336,6 +481,9 @@ impl BridlePolicy {
         if env.ledger().timestamp() >= mandate.expiry {
             return Err(Error::Expired);
         }
+        if env.ledger().timestamp() < mandate.frozen_until {
+            return Err(Error::Frozen);
+        }
         if amount <= 0 {
             return Err(Error::InvalidAmount);
         }
@@ -360,20 +508,29 @@ impl BridlePolicy {
                 _ => return Err(Error::NeedsReview),
             }
         }
-        if amount > mandate.escrow {
+        // Rounds down; amount <= per_tx_cap, so this cannot overflow i128.
+        let fee = amount * mandate.fee_bps as i128 / 10_000;
+        let fee_to: Option<Address> = if fee > 0 {
+            env.storage().instance().get(&DataKey::FeeTo)
+        } else {
+            None
+        };
+        // No fee account set: no fee is taken.
+        let fee = if fee_to.is_some() { fee } else { 0 };
+        if amount + fee > mandate.escrow {
             return Err(Error::InsufficientEscrow);
         }
 
         mandate.spent += amount;
-        mandate.escrow -= amount;
+        mandate.escrow -= amount + fee;
         Self::save(&env, mandate_id, &mandate);
 
-        token::Client::new(&env, &mandate.asset).transfer(
-            &env.current_contract_address(),
-            &payee,
-            &amount,
-        );
-        PaymentMade { mandate_id, payee, amount }.publish(&env);
+        let token = token::Client::new(&env, &mandate.asset);
+        token.transfer(&env.current_contract_address(), &payee, &amount);
+        if let Some(to) = fee_to {
+            token.transfer(&env.current_contract_address(), &to, &fee);
+        }
+        PaymentMade { mandate_id, payee, amount, fee }.publish(&env);
         Ok(mandate.spent)
     }
 
